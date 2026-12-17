@@ -411,6 +411,10 @@ input[type=number]{-moz-appearance:textfield}
         <input class="form-input" id="f-customer" type="text" placeholder="農家名・会社名">
       </div>
       <div class="form-group">
+        <label class="form-label">注文主のよみ<span style="font-weight:400;color:var(--text2);font-size:11px">（ひらがな・一覧を50音順に並べるのに使います）</span></label>
+        <input class="form-input" id="f-customer-yomi" type="text" placeholder="例：ふくおか" inputmode="kana">
+      </div>
+      <div class="form-group">
         <label class="form-label">携帯電話番号</label>
         <input class="form-input" id="f-phone" type="tel" placeholder="090-1234-5678" inputmode="tel">
       </div>
@@ -679,11 +683,6 @@ input[type=number]{-moz-appearance:textfield}
     <div></div>
   </div>
   <div class="scroll-body" style="padding:0">
-    <div class="settings-section-title">注文主の並び順（50音）</div>
-    <div style="padding:8px 16px;background:var(--green-l);font-size:11px;color:var(--text2);line-height:1.6">
-      注文一覧の注文主ボタンを50音順に並べます。漢字の読みはよくある姓から推定していますので、違っていればここで直してください（直した読みだけが保存されます）。
-    </div>
-    <div id="yomi-editor" style="background:#fff;border-bottom:1px solid var(--border)"></div>
     <div class="settings-section-title">データ管理</div>
     <button class="settings-item" id="btn-open-master">
       <span class="settings-icon">📦</span>
@@ -1068,7 +1067,7 @@ function showScreen(id) {
 const ORDER_FIELDS = [
   'f-sow-actual','f-sow-trays',
   'f-outsourced','f-os-ordered','f-os-order-date','f-os-qty','f-os-eta','f-os-arrived','f-os-memo',
-  'f-orderDate','f-customer','f-phone','f-type-sel','f-type','f-crop',
+  'f-orderDate','f-customer','f-customer-yomi','f-phone','f-type-sel','f-type','f-crop',
   'f-variety-single','f-variety-scion','f-variety-stock','f-qty','f-price',
   'f-delivery','f-sow','f-graft','f-ship','f-best','f-pot','f-memo',
   'f-sow-qty','f-ship-qty','f-seed-ordered','f-seed-treat','f-seed-ingr',
@@ -1146,7 +1145,6 @@ function showTab(tab) {
   showScreen(map[tab]);
   if (tab === 'orders')   renderOrderList();
   if (tab === 'pesticide') renderPestList();
-  if (tab === 'settings')  renderYomiEditor();
 }
 
 // ── タキイ品種マスター初期データ（2026年5月1日現在 登録中・出願中） ──────────
@@ -3332,6 +3330,7 @@ function openOrderForm(order = null) {
   document.getElementById('btn-order-delete').style.display = order ? '' : 'none';
   document.getElementById('f-orderDate').value = order?.orderDate ?? today();
   document.getElementById('f-customer').value = order?.customer ?? '';
+  fillCustomerYomiField();                     // 既知の注文主なら保存済みの読み、新規なら推定を入れる
   document.getElementById('f-phone').value    = order?.phone ?? '';
   // SMS/写真報告ボタンの表示制御（保存済みの注文かつ電話番号入力済みの場合のみ）
   document.getElementById('order-sms-actions').style.display = (order && order.phone) ? '' : 'none';
@@ -3896,6 +3895,8 @@ document.getElementById('btn-order-submit').onclick = async () => {
   const btn = document.getElementById('btn-order-submit');
   btn.disabled = true; btn.textContent = '保存中…';
 
+  saveCustomerYomiFromForm();   // 注文主のよみを覚える（一覧を50音順に並べるのに使う）
+
   const data = {
     orderDate: document.getElementById('f-orderDate').value,
     customer:  document.getElementById('f-customer').value,
@@ -4165,68 +4166,55 @@ function renderCustomerChips() {
     };
     box.appendChild(chip);
   });
-  // 読みが分からない注文主があれば、設定で直せることを知らせる
-  if (unknown.length) {
-    const fix = document.createElement('button');
-    fix.className = 'cust-chip';
-    fix.style.cssText = 'border-style:dashed;color:var(--text2)';
-    fix.textContent = '読み未設定 ' + unknown.length + '件 ›';
-    fix.onclick = () => {
-      showTab('settings');
-      setTimeout(() => {
-        const ed = document.getElementById('yomi-editor');
-        if (ed) ed.scrollIntoView({ block: 'start' });
-      }, 100);
-    };
-    box.appendChild(fix);
-  }
 }
 
-// 設定画面：読みの一覧と手直し
-function renderYomiEditor() {
-  const box = document.getElementById('yomi-editor');
-  if (!box) return;
-  const { ordered } = sortCustomersByYomi(allCustomerNames());
-  box.innerHTML = '';
-  if (!ordered.length) {
-    box.innerHTML = '<div style="padding:12px 16px;font-size:12px;color:var(--text2)">注文主がまだ登録されていません。</div>';
-    return;
-  }
-  ordered.forEach(n => {
-    const fixed = (customerYomi[n] || '').trim();
-    const est   = estimateYomi(n);
-    const row = document.createElement('div');
-    row.style.cssText = 'display:flex;align-items:center;gap:8px;padding:7px 16px;border-bottom:1px solid var(--border)';
-    const nm = document.createElement('div');
-    nm.style.cssText = 'flex:0 0 38%;font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap';
-    nm.textContent = n;
-    const inp = document.createElement('input');
-    inp.type = 'text';
-    inp.className = 'form-input';
-    inp.style.cssText = 'flex:1;font-size:13px;padding:6px 8px';
-    inp.value = fixed;
-    inp.placeholder = est ? est + '（推定）' : 'よみを入力（ひらがな）';
-    inp.inputMode = 'kana';
-    const badge = document.createElement('span');
-    badge.style.cssText = 'font-size:10px;flex-shrink:0;width:34px;text-align:right';
-    const paintBadge = () => {
-      const has = !!(customerYomi[n] || '').trim();
-      badge.textContent = has ? '確定' : (est ? '推定' : '未設定');
-      badge.style.color = has ? 'var(--green)' : (est ? 'var(--text2)' : '#E65100');
-    };
-    paintBadge();
-    const save = () => {
-      const v = inp.value.trim();
-      if (v) customerYomi[n] = v; else delete customerYomi[n];
-      lsSet('nae-customer-yomi', customerYomi);
-      paintBadge();
-      renderCustomerChips();
-    };
-    inp.onchange = save;
-    inp.onblur   = save;
-    row.appendChild(nm); row.appendChild(inp); row.appendChild(badge);
-    box.appendChild(row);
+// ── 注文フォームの「注文主のよみ」────────────────────
+// 既に読みがある注文主ならそれを、新規の注文主なら推定を入れておく。
+// 推定できない（＝よくある姓に無い）場合だけ、入力をお願いする見た目にする。
+function fillCustomerYomiField() {
+  const nameEl = document.getElementById('f-customer');
+  const yomiEl = document.getElementById('f-customer-yomi');
+  if (!nameEl || !yomiEl) return;
+  const name = nameEl.value.trim();
+  const saved = (customerYomi[name] || '').trim();
+  const est   = name ? estimateYomi(name) : '';
+  yomiEl.value = saved || est || '';
+  yomiEl.placeholder = name && !saved && !est
+    ? 'よみを入力してください（例：ふくおか）'
+    : '例：ふくおか';
+  yomiEl.style.borderColor = (name && !yomiEl.value) ? '#E65100' : '';
+}
+// 注文主を入れ替えたら、よみも入れ替える
+(function initCustomerYomiField(){
+  const nameEl = document.getElementById('f-customer');
+  const yomiEl = document.getElementById('f-customer-yomi');
+  if (!nameEl || !yomiEl) return;
+  // 手で読みを直した後に名前を触っても上書きしないよう、名前が変わった時だけ入れ直す
+  let lastName = '';
+  const sync = () => {
+    const n = nameEl.value.trim();
+    if (n === lastName) return;
+    lastName = n;
+    fillCustomerYomiField();
+  };
+  nameEl.addEventListener('change', sync);
+  nameEl.addEventListener('blur', sync);
+  yomiEl.addEventListener('input', () => {
+    yomiEl.style.borderColor = yomiEl.value.trim() ? '' : '#E65100';
   });
+})();
+// 保存時に呼ぶ：入力された読みを注文主ごとに覚える
+function saveCustomerYomiFromForm() {
+  const nameEl = document.getElementById('f-customer');
+  const yomiEl = document.getElementById('f-customer-yomi');
+  if (!nameEl || !yomiEl) return;
+  const name = nameEl.value.trim();
+  if (!name) return;
+  const v = toHiragana(yomiEl.value.trim());
+  if (!v) return;
+  if (customerYomi[name] === v) return;
+  customerYomi[name] = v;
+  lsSet('nae-customer-yomi', customerYomi);
 }
 
 function renderOrderList() {

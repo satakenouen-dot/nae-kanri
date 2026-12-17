@@ -1272,6 +1272,8 @@ function initApp() {
     setTimeout(autoSyncOnStart, 300);
     // Googleカレンダーの予定表示がONなら、最新の予定を取りに行く
     setTimeout(() => { if (gcalShowCfg.enabled) loadGcalForView({ silent: true }); }, 700);
+    // 前回カレンダーに送れなかった注文があれば送る（保存したのに入らない状態を解消）
+    setTimeout(() => flushGcalQueue(), 1200);
     // ⑵ 保存されずに終わった入力があれば復元を促す
     setTimeout(offerOrderDraft, 400);
     // 播種忘れアラーム：起動時に予定超過があれば必ず知らせる
@@ -1514,6 +1516,11 @@ function mergeRemoteIntoLocal(remote) {
     customerYomi = Object.assign({}, remote.customerYomi, customerYomi);
     lsSet('nae-customer-yomi', customerYomi);
   }
+  // カレンダーの予定IDの控えも共有する。無いと別端末が同じ予定を作り直して重複する
+  if (remote.gcalSyncMap && typeof remote.gcalSyncMap === 'object') {
+    gcalSyncMap = Object.assign({}, remote.gcalSyncMap, gcalSyncMap);
+    lsSet('nae-gcal-sync', gcalSyncMap);
+  }
   saveOrders(); savePestLogs(); savePestMaster(); saveVarietyMaster(); saveLeadStats(); saveDeletedIds();
   computeBestStats();
   refreshSeedIngrList();
@@ -1589,7 +1596,7 @@ async function saveBackupToDrive() {
   if (remote) mergeInfo = mergeRemoteIntoLocal(remote);
 
   const json = JSON.stringify({
-    orders, pestLogs, pestMaster, varietyMaster, leadStats, customerYomi, deletedIds,
+    orders, pestLogs, pestMaster, varietyMaster, leadStats, customerYomi, gcalSyncMap, deletedIds,
     exportedAt: new Date().toISOString(), version: 2
   }, null, 2);
   const fileName = 'nae-backup_' + jstStamp(false).split('_')[0] + '.json';  // 1日1ファイル
@@ -2147,7 +2154,9 @@ let gcalTokenClient = null;
 let gcalAccessToken = null;
 let gcalSyncMap = lsGet('nae-gcal-sync', {});
 let gcalReminderCfg = lsGet('nae-gcal-cfg', { enabled: true, hour: 8, daysBefore: [1] });
-let gcalPendingAction = null;   // 'sync' | 'fetch'
+let gcalPendingAction = null;   // 'sync' | 'fetch' | 'flush'
+// アプリが作った予定の目印（端末をまたいでも自分の予定だと分かるようにする）
+const GCAL_APP_MARK = '— 苗生産管理アプリ';
 
 // ── カレンダー用トークンの引き継ぎ（ドライブと同じ仕組み）────
 // スマホは開くたびに新セッションになるので、1時間有効なトークンを端末に残す
@@ -2213,6 +2222,8 @@ async function fetchGcalMonth(y, m) {
     for (const ev of (data.items || [])) {
       if (ev.status === 'cancelled') continue;
       if (own.has(ev.id)) continue;                 // アプリが作った予定は除外
+      // 別端末で登録した分は手元のIDの控えに無いので、説明文の目印でも判定する
+      if ((ev.description || '').indexOf(GCAL_APP_MARK) >= 0) continue;
       const st = ev.start || {};
       let date, time = '';
       if (st.date) {                                // 終日予定
@@ -2286,7 +2297,7 @@ function armGcalFirstTouch() {
     document.removeEventListener('keydown', go, true);
     gcalTouchArmed = false;
     if (!gcalTokenClient) return;
-    gcalPendingAction = 'fetch';
+    if (!gcalPendingAction) gcalPendingAction = 'fetch';   // 呼び出し元の指定を優先
     try { gcalTokenClient.requestAccessToken(); } catch(e) {}
   };
   document.addEventListener('pointerdown', go, true);
@@ -2383,7 +2394,12 @@ function initGcal() {
         saveGcToken(resp);
         const act = gcalPendingAction;
         gcalPendingAction = null;
-        if (act === 'fetch') { loadGcalForView({ silent: true }); return; }
+        if (act === 'flush') { flushGcalQueue(); return; }
+        if (act === 'fetch') {
+          loadGcalForView({ silent: true });
+          flushGcalQueue({ quiet: true });   // 未送信の注文があればついでに送る
+          return;
+        }
         doGcalSync();
       }
     });
@@ -2393,6 +2409,33 @@ initGcal();
 window.addEventListener('load', initGcal);
 
 function pad2(n) { return String(n).padStart(2, '0'); }
+
+// 注文からカレンダーに入れる予定を組み立てる（手動・自動の両方でここだけを使う）
+// 播種は実際に播いた日が入っていればそちらを優先する（予定のままにしない）
+function gcalOrderFields(o) {
+  const qty = o.qty ? ' ' + o.qty : '';
+  const variety = o.variety ? '（' + o.variety + '）' : '';
+  const desc = (extra) => [
+    o.customer ? '注文主: ' + o.customer : '',
+    o.type ? '苗規格: ' + o.type : '',
+    o.qty ? '数量: ' + o.qty : '',
+    extra || '',
+    o.memo ? 'メモ: ' + o.memo : ''
+  ].filter(Boolean).concat(['', GCAL_APP_MARK]).join('\n');
+  const mk = (key, label, date, icon, extra) => ({
+    key, date: date || '',
+    summary: icon + ' ' + label + ' ' + (o.crop || '') + variety + qty,
+    description: desc(extra)
+  });
+  const sowActual = !!o.sowDateActual;
+  return [
+    mk('sow', sowActual ? '播種済' : '播種', o.sowDateActual || o.sowDate, '🌱',
+       sowActual && o.sowTrays ? '播種枚数: ' + o.sowTrays : ''),
+    mk('graft', isGraft(o.type) ? '接ぎ木' : '定植', o.graftDate, isGraft(o.type) ? '🪡' : '🌿'),
+    mk('pot', '鉢上げ', o.potDate, '🪴'),
+    mk('ship', '出荷', o.shipDate || o.delivery, '📦')
+  ];
+}
 
 function buildReminders() {
   if (!gcalReminderCfg.enabled) return { useDefault: false, overrides: [] };
@@ -2463,36 +2506,18 @@ async function doGcalSync() {
   const errorMsgs = [];
 
   try {
-    // 注文の各日付をイベント化（過去日付は通知不要なのでスキップ）
-    const todayStr = today();
+    // 注文の各日付をイベント化
     for (const o of orders) {
-      const fields = [
-        { key: 'sow',   label: '播種',   date: o.sowDate,   icon: '🌱' },
-        { key: 'graft', label: isGraft(o.type) ? '接ぎ木' : '定植', date: o.graftDate, icon: isGraft(o.type) ? '🪡' : '🌿' },
-        { key: 'pot',   label: '鉢上げ', date: o.potDate,   icon: '🪴' },
-        { key: 'ship',  label: '出荷',   date: o.shipDate || o.delivery, icon: '📦' }
-      ];
-      for (const f of fields) {
+      for (const f of gcalOrderFields(o)) {
         if (!f.date) continue;
         const syncKey = 'order:' + o.id + ':' + f.key;
-        const qty = o.qty ? ' ' + o.qty : '';
-        const variety = o.variety ? '（' + o.variety + '）' : '';
-        const summary = f.icon + ' ' + f.label + ' ' + o.crop + variety + qty;
-        const description = [
-          o.customer ? '注文主: ' + o.customer : '',
-          o.type ? '苗規格: ' + o.type : '',
-          o.qty ? '数量: ' + o.qty : '',
-          o.memo ? 'メモ: ' + o.memo : '',
-          '',
-          '— 苗生産管理アプリ'
-        ].filter(s => s !== undefined).join('\n');
-        const event = buildTimedEvent(f.date, summary, description);
         if (labelEl) labelEl.textContent = '同期中... ' + (++count) + '件';
         try {
-          await gcalUpsertEvent(syncKey, event);
+          await gcalUpsertEvent(syncKey, buildTimedEvent(f.date, f.summary, f.description));
         } catch(e) {
           if (e.message === 'AUTH') {
             clearGcToken();
+            gcalPendingAction = 'sync';
             gcalTokenClient.requestAccessToken();
             return;
           }
@@ -2501,6 +2526,7 @@ async function doGcalSync() {
           console.error('GCal sync error:', syncKey, e);
         }
       }
+      unqueueGcalOrder(o.id);   // 手動同期で送れたので控えから外す
     }
 
     // 農薬散布記録を同期
@@ -2550,33 +2576,92 @@ async function doGcalSync() {
   }
 }
 
-// 注文保存時：認証済みならGoogleカレンダーへ静かに同期（播種日などをスマホ通知）
-async function autoSyncOrderToGcal(o) {
-  if (!gcalReminderCfg.enabled || !restoreGcToken() || !o) return;
-  const fields = [
-    { key: 'sow',   label: '播種',   date: o.sowDate,   icon: '🌱' },
-    { key: 'graft', label: isGraft(o.type) ? '接ぎ木' : '定植', date: o.graftDate, icon: isGraft(o.type) ? '🪡' : '🌿' },
-    { key: 'pot',   label: '鉢上げ', date: o.potDate,   icon: '🪴' },
-    { key: 'ship',  label: '出荷',   date: o.shipDate || o.delivery, icon: '📦' }
-  ];
-  for (const f of fields) {
+// 注文1件をGoogleカレンダーに反映（手動同期・自動同期の両方でここを使う）
+// 戻り値 true=完了 / false=認証切れで中断
+async function syncOrderToGcal(o, onProgress) {
+  for (const f of gcalOrderFields(o)) {
     if (!f.date) continue;
     const syncKey = 'order:' + o.id + ':' + f.key;
-    const qty = o.qty ? ' ' + o.qty : '';
-    const variety = o.variety ? '（' + o.variety + '）' : '';
-    const summary = f.icon + ' ' + f.label + ' ' + o.crop + variety + qty;
-    const description = [
-      o.customer ? '注文主: ' + o.customer : '',
-      o.type ? '苗規格: ' + o.type : '',
-      o.memo ? 'メモ: ' + o.memo : '',
-      '', '— 苗生産管理アプリ'
-    ].filter(s => s).join('\n');
+    if (onProgress) onProgress();
     try {
-      await gcalUpsertEvent(syncKey, buildTimedEvent(f.date, summary, description));
+      await gcalUpsertEvent(syncKey, buildTimedEvent(f.date, f.summary, f.description));
     } catch(e) {
-      if (e.message === 'AUTH') { clearGcToken(); return; }
-      console.error('auto gcal sync:', syncKey, e);
+      if (e.message === 'AUTH') { clearGcToken(); return false; }
+      throw e;
     }
+  }
+  return true;
+}
+
+// ── 注文保存時の自動同期 ────────────────────────────────
+// 以前はカレンダーの認証が無いと黙って諦めていたため、保存しても
+// Googleカレンダーに入らないことがあった。未送信分を控えておき、
+// 認証が取れ次第（または次に画面を触った時に）まとめて送る。
+let gcalPendingOrders = lsGet('nae-gcal-pending', []);
+function queueGcalOrder(id) {
+  if (!id || gcalPendingOrders.includes(id)) return;
+  gcalPendingOrders.push(id);
+  lsSet('nae-gcal-pending', gcalPendingOrders);
+}
+function unqueueGcalOrder(id) {
+  gcalPendingOrders = gcalPendingOrders.filter(x => x !== id);
+  lsSet('nae-gcal-pending', gcalPendingOrders);
+}
+
+async function autoSyncOrderToGcal(o) {
+  if (!gcalReminderCfg.enabled || !o) return;
+  queueGcalOrder(o.id);
+  await flushGcalQueue();
+}
+
+// 控えてある注文をまとめてGoogleカレンダーへ送る
+let gcalFlushing = false;
+async function flushGcalQueue(opts) {
+  if (gcalFlushing) return;
+  if (!gcalReminderCfg.enabled || !gcalPendingOrders.length) return;
+  if (!restoreGcToken()) {
+    // 認証画面は画面操作が必要なので、次に触った時に取得してから送る
+    gcalPendingAction = 'flush';
+    armGcalFirstTouch();
+    return;
+  }
+  gcalFlushing = true;
+  let done = 0;
+  try {
+    for (const id of gcalPendingOrders.slice()) {
+      const o = orders.find(x => x.id === id);
+      if (!o) { unqueueGcalOrder(id); continue; }   // 削除済み
+      let ok = false;
+      try { ok = await syncOrderToGcal(o); }
+      catch(e) { console.error('gcal flush:', id, e); break; }
+      if (!ok) return;                              // 認証切れ。控えは残す
+      unqueueGcalOrder(id);
+      done++;
+    }
+    if (done && !(opts && opts.quiet)) {
+      showSyncChip('📅 カレンダーに登録しました（' + done + '件）', 3000);
+    }
+  } finally {
+    gcalFlushing = false;
+  }
+}
+
+// 注文を消したらカレンダーの予定も消す（取り消した予定が残らないように）
+async function removeOrderFromGcal(orderId) {
+  if (!restoreGcToken()) return;
+  for (const key of ['sow','graft','pot','ship']) {
+    const syncKey = 'order:' + orderId + ':' + key;
+    const id = gcalSyncMap[syncKey];
+    if (!id) continue;
+    try {
+      const res = await fetch(
+        'https://www.googleapis.com/calendar/v3/calendars/primary/events/' + id,
+        { method: 'DELETE', headers: { 'Authorization': 'Bearer ' + gcalAccessToken } });
+      if (res.ok || res.status === 404 || res.status === 410) {
+        delete gcalSyncMap[syncKey];
+        lsSet('nae-gcal-sync', gcalSyncMap);
+      }
+    } catch(e) { console.error('gcal delete:', syncKey, e); }
   }
 }
 
@@ -3741,9 +3826,12 @@ document.getElementById('btn-order-form-back').onclick = () => showTab(currentTa
 
 document.getElementById('btn-order-delete').onclick = () => {
   if (!confirm('この注文を削除しますか？')) return;
+  const _delId = editingOrderId;
   markDeleted(editingOrderId);   // 他端末との合体時に復活させない
   markOrderFormSaved();          // 削除したので未保存警告は不要
   clearOrderDraft();
+  unqueueGcalOrder(_delId);
+  removeOrderFromGcal(_delId).catch(() => {});   // カレンダーの予定も消す
   orders = orders.filter(o => o.id !== editingOrderId);
   saveOrders();
   computeBestStats();
